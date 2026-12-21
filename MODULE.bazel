@@ -21,30 +21,30 @@ local_path_override(
 
 git_override(
     module_name = "rattle_bigint",
-    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    commit = "40e6459091d9905f436bc724dc219017626c4816",
     remote = "https://github.com/PraxisGrove/rattle-bigint.git",
 )
 
 git_override(
     module_name = "rattle_crypto",
-    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
+    commit = "43f343a7a72212b9f4bb4036203d954d34d0c170",
     remote = "https://github.com/PraxisGrove/rattle-crypto.git",
 )
 
 git_override(
     module_name = "rattle_compress",
-    commit = "7776b97b35d03d06cc0cbda6f4a36b5f9f08e76a",
+    commit = "e187f527c1d136d3d1781af1192176a9372da48a",
     remote = "https://github.com/PraxisGrove/rattle-compress.git",
 )
 
 git_override(
     module_name = "rattle_protobuf",
-    commit = "dd275bfa77d26f9bbe8d2a26896c28748982fe61",
+    commit = "c4504980dc01f41742b0492f64ddbf087da9b5eb",
     remote = "https://github.com/PraxisGrove/rattle-protobuf.git",
 )
 
 git_override(
     module_name = "rattle_http2",
-    commit = "2b7160262cd498d49a5b965d33944448ddf27463",
+    commit = "d92e5eb3fe8189eb3f4b79fc3ab2f72a2bf04bc4",
     remote = "https://github.com/PraxisGrove/rattle-http2.git",
 )

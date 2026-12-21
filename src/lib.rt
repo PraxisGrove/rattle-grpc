@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-grpc`: Sans-I/O gRPC over HTTP/2 & gRPC-Web 5-byte length-prefixed framer,
+//! `identity`/`gzip` per-message compression, `GrpcStatus`, `grpc-timeout`, percent-encoded
+//! `grpc-message`, `-bin` Base64 metadata, HTTP/2 `HeaderField` builders, and `GrpcServiceRouter`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_compress::{gzip_compress, gzip_decompress_with_limit};
+use rattle_crypto::encoding::{decode_base64, encode_base64};
+use rattle_http2::HeaderField;
+use rattle_protobuf::DEFAULT_MAX_GRPC_MESSAGE_BYTES;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+pub const GRPC_WEB_TRAILER_FLAG: u8 = 0x80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcStatus {
+    Ok = 0,
+    Cancelled = 1,
+    Unknown = 2,
+    InvalidArgument = 3,
+    DeadlineExceeded = 4,
+    NotFound = 5,
+    AlreadyExists = 6,
+    PermissionDenied = 7,
+    ResourceExhausted = 8,
+    FailedPrecondition = 9,
+    Aborted = 10,
+    OutOfRange = 11,
+    Unimplemented = 12,
+    Internal = 13,
+    Unavailable = 14,
+    DataLoss = 15,
+    Unauthenticated = 16,
+}
+
+impl GrpcStatus {
+    pub fn from_u32(v: u32) -> GrpcStatus {
+        match v {
+            0 => GrpcStatus::Ok,
+            1 => GrpcStatus::Cancelled,
+            3 => GrpcStatus::InvalidArgument,
+            4 => GrpcStatus::DeadlineExceeded,
+            5 => GrpcStatus::NotFound,
+            6 => GrpcStatus::AlreadyExists,
+            7 => GrpcStatus::PermissionDenied,
+            8 => GrpcStatus::ResourceExhausted,
+            9 => GrpcStatus::FailedPrecondition,
+            10 => GrpcStatus::Aborted,
+            11 => GrpcStatus::OutOfRange,
+            12 => GrpcStatus::Unimplemented,
+            13 => GrpcStatus::Internal,
+            14 => GrpcStatus::Unavailable,
+            15 => GrpcStatus::DataLoss,
+            16 => GrpcStatus::Unauthenticated,
+            _ => GrpcStatus::Unknown,
+        }
+    }
+
+    pub fn code_str(self) -> &'static str {
+        match self {
+            GrpcStatus::Ok => "0",
+            GrpcStatus::Cancelled => "1",
+            GrpcStatus::Unknown => "2",
+            GrpcStatus::InvalidArgument => "3",
+            GrpcStatus::DeadlineExceeded => "4",
+            GrpcStatus::NotFound => "5",
+            GrpcStatus::AlreadyExists => "6",
+            GrpcStatus::PermissionDenied => "7",
+            GrpcStatus::ResourceExhausted => "8",
+            GrpcStatus::FailedPrecondition => "9",
+            GrpcStatus::Aborted => "10",
+            GrpcStatus::OutOfRange => "11",
+            GrpcStatus::Unimplemented => "12",
+            GrpcStatus::Internal => "13",
+            GrpcStatus::Unavailable => "14",
+            GrpcStatus::DataLoss => "15",
+            GrpcStatus::Unauthenticated => "16",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcEncoding {
+    Identity,
+    Gzip,
+}
+
+impl GrpcEncoding {
+    pub fn parse_header(v: Option<&str>) -> Result<GrpcEncoding, GrpcWireError> {
+        match v.map(str::trim) {
+            None | Some("") | Some("identity") => Ok(GrpcEncoding::Identity),
+            Some("gzip") => Ok(GrpcEncoding::Gzip),
+            Some(_) => Err(GrpcWireError::UnsupportedEncoding),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrpcEncoding::Identity => "identity",
+            GrpcEncoding::Gzip => "gzip",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcWireError {
+    MessageTooLarge,
+    InvalidCompressionFlag(u8),
+    UnsupportedEncoding,
+    DecompressionFailed,
+    InvalidBase64,
+    MalformedTimeout,
+    TruncatedFrame,
+}
+
+// ---------------------------------------------------------------------------
+// 1. `grpc-timeout`, Percent-Encoded `grpc-message`, and `-bin` Metadata
+// ---------------------------------------------------------------------------
+
+/// Parses gRPC HTTP/2 `Timeout` (`1..=8` ASCII digits + unit `H`/`M`/`S`/`m`/`u`/`n`) into milliseconds.
+pub fn parse_grpc_timeout_ms(raw: &str) -> Result<u64, GrpcWireError> {
+    let s = raw.trim();
+    if s.len() < 2 || s.len() > 9 {
+        return Err(GrpcWireError::MalformedTimeout);
+    }
+    let (digits, unit) = s.split_at(s.len() - 1);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GrpcWireError::MalformedTimeout);
+    }
+    let val = digits
+        .parse::<u64>()
+        .map_err(|_| GrpcWireError::MalformedTimeout)?;
+    match unit.as_bytes()[0] {
+        b'H' => Ok(val.saturating_mul(3_600_000)),
+        b'M' => Ok(val.saturating_mul(60_000)),
+        b'S' => Ok(val.saturating_mul(1_000)),
+        b'm' => Ok(val),
+        b'u' => Ok(val.div_ceil(1_000)),
+        b'n' => Ok(val.div_ceil(1_000_000)),
+        _ => Err(GrpcWireError::MalformedTimeout),
+    }
+}
+
+pub fn format_grpc_timeout_ms(ms: u64) -> String {
+    if ms > 0 && ms % 1_000 == 0 && ms / 1_000 <= 99_999_999 {
+        format!("{}S", ms / 1_000)
+    } else {
+        format!("{}m", ms.min(99_999_999))
+    }
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+pub fn encode_grpc_status_message(msg: &str) -> String {
+    let mut out = Vec::with_capacity(msg.len() + 8);
+    for &b in msg.as_bytes() {
+        if (0x20..=0x7E).contains(&b) && b != b'%' {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX_UPPER[(b >> 4) as usize]);
+            out.push(HEX_UPPER[(b & 0x0F) as usize]);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+pub fn decode_grpc_status_message(encoded: &str) -> String {
+    let b = encoded.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn encode_binary_metadata(raw: &[u8]) -> String {
+    encode_base64(raw).trim_end_matches('=').to_string()
+}
+
+pub fn decode_binary_metadata(val: &str) -> Result<Vec<u8>, GrpcWireError> {
+    let mut padded = String::from(val.trim());
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    decode_base64(&padded).map_err(|_| GrpcWireError::InvalidBase64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. 5-Byte Length-Prefixed Framing (`GrpcFramer`) & gRPC-Web Trailer Codec
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrpcFrame {
+    Data(Vec<u8>),
+    WebTrailers(Vec<(String, String)>),
+}
+
+pub fn encode_grpc_data_frame(payload: &[u8], encoding: GrpcEncoding) -> Vec<u8> {
+    let (flag, body) = match encoding {
+        GrpcEncoding::Identity => (0u8, payload.to_vec()),
+        GrpcEncoding::Gzip => (1u8, gzip_compress(payload)),
+    };
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(flag);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+pub fn encode_grpc_web_trailers_frame(status: GrpcStatus, message: &str) -> Vec<u8> {
+    let mut txt = format!("grpc-status: {}\r\n", status.code_str());
+    if !message.is_empty() {
+        txt.push_str(&format!(
+            "grpc-message: {}\r\n",
+            encode_grpc_status_message(message)
+        ));
+    }
+    let b = txt.into_bytes();
+    let mut out = Vec::with_capacity(5 + b.len());
+    out.push(GRPC_WEB_TRAILER_FLAG);
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(&b);
+    out
+}
+
+pub struct GrpcFramer {
+    buf: Vec<u8>,
+    encoding: GrpcEncoding,
+    max_message_bytes: usize,
+}
+
+impl GrpcFramer {
+    pub fn new(encoding: GrpcEncoding, max_message_bytes: usize) -> GrpcFramer {
+        GrpcFramer {
+            buf: Vec::new(),
+            encoding,
+            max_message_bytes,
+        }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<GrpcFrame>, GrpcWireError> {
+        if self.buf.len() < 5 {
+            return Ok(None);
+        }
+        let flag = self.buf[0];
+        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        if len > self.max_message_bytes {
+            return Err(GrpcWireError::MessageTooLarge);
+        }
+        if self.buf.len() < 5 + len {
+            return Ok(None);
+        }
+        let raw_payload: Vec<u8> = self.buf[5..5 + len].to_vec();
+        self.buf.drain(..5 + len);
+
+        if flag == GRPC_WEB_TRAILER_FLAG {
+            let txt = String::from_utf8_lossy(&raw_payload);
+            let mut pairs = Vec::new();
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    pairs.push((
+                        k.trim().to_ascii_lowercase(),
+                        String::from(v.trim()),
+                    ));
+                }
+            }
+            return Ok(Some(GrpcFrame::WebTrailers(pairs)));
+        }
+
+        let decoded = match flag {
+            0 => raw_payload,
+            1 => match self.encoding {
+                GrpcEncoding::Gzip => {
+                    gzip_decompress_with_limit(&raw_payload, self.max_message_bytes)
+                        .map_err(|_| GrpcWireError::DecompressionFailed)?
+                }
+                GrpcEncoding::Identity => return Err(GrpcWireError::UnsupportedEncoding),
+            },
+            other => return Err(GrpcWireError::InvalidCompressionFlag(other)),
+        };
+        Ok(Some(GrpcFrame::Data(decoded)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. HTTP/2 Header & Trailer Builders + Unified `GrpcServiceRouter`
+// ---------------------------------------------------------------------------
+
+pub fn build_h2_grpc_request_headers(
+    authority: &str,
+    full_method_path: &str,
+    encoding: GrpcEncoding,
+    timeout_ms: Option<u64>,
+) -> Vec<HeaderField> {
+    let mut h = vec![
+        HeaderField::new(":method", "POST"),
+        HeaderField::new(":scheme", "https"),
+        HeaderField::new(":path", full_method_path),
+        HeaderField::new(":authority", authority),
+        HeaderField::new("content-type", "application/grpc+proto"),
+        HeaderField::new("te", "trailers"),
+        HeaderField::new("grpc-accept-encoding", "gzip"),
+    ];
+    if encoding != GrpcEncoding::Identity {
+        h.push(HeaderField::new("grpc-encoding", encoding.as_str()));
+    }
+    if let Some(ms) = timeout_ms {
+        h.push(HeaderField::new("grpc-timeout", format_grpc_timeout_ms(ms)));
+    }
+    h
+}
+
+pub fn build_h2_grpc_response_headers(encoding: GrpcEncoding) -> Vec<HeaderField> {
+    let mut h = vec![
+        HeaderField::new(":status", "200"),
+        HeaderField::new("content-type", "application/grpc+proto"),
+    ];
+    if encoding != GrpcEncoding::Identity {
+        h.push(HeaderField::new("grpc-encoding", encoding.as_str()));
+    }
+    h
+}
+
+pub fn build_h2_grpc_trailers(status: GrpcStatus, message: &str) -> Vec<HeaderField> {
+    let mut t = vec![HeaderField::new("grpc-status", status.code_str())];
+    if !message.is_empty() {
+        t.push(HeaderField::new(
+            "grpc-message",
+            encode_grpc_status_message(message),
+        ));
+    }
+    t
+}
+
+type UnaryHandler =
+    Box<dyn Fn(&[u8], &[(&str, &str)]) -> Result<Vec<u8>, (GrpcStatus, String)> + Send + Sync>;
+
+pub struct GrpcHttpResponse {
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    pub grpc_status: GrpcStatus,
+    pub grpc_message: String,
+}
+
+pub struct GrpcServiceRouter {
+    unary_methods: BTreeMap<String, UnaryHandler>,
+    max_message_bytes: usize,
+}
+
+impl Default for GrpcServiceRouter {
+    fn default() -> GrpcServiceRouter {
+        GrpcServiceRouter::new()
+    }
+}
+
+impl GrpcServiceRouter {
+    pub fn new() -> GrpcServiceRouter {
+        GrpcServiceRouter {
+            unary_methods: BTreeMap::new(),
+            max_message_bytes: DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+        }
+    }
+
+    pub fn register_unary<F>(&mut self, full_path: &str, handler: F)
+    where
+        F: Fn(&[u8], &[(&str, &str)]) -> Result<Vec<u8>, (GrpcStatus, String)>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.unary_methods
+            .insert(String::from(full_path), Box::new(handler));
+    }
+
+    /// Dispatches a gRPC or gRPC-Web (`application/grpc`, `application/grpc-web+proto`,
+    /// or `application/grpc-web-text`) HTTP POST call.
+    pub fn dispatch_http_post(
+        &self,
+        path: &str,
+        content_type: Option<&str>,
+        grpc_encoding_hdr: Option<&str>,
+        metadata_headers: &[(&str, &str)],
+        raw_body: &[u8],
+    ) -> GrpcHttpResponse {
+        let ct = content_type.unwrap_or("application/grpc");
+        let is_web_text = ct.contains("grpc-web-text");
+        let is_web = is_web_text || ct.contains("grpc-web");
+        let resp_ct = if is_web_text {
+            "application/grpc-web-text"
+        } else if is_web {
+            "application/grpc-web+proto"
+        } else {
+            "application/grpc+proto"
+        };
+
+        let finish_resp = |data_frame: Option<Vec<u8>>, st: GrpcStatus, msg: String| {
+            let mut stream = data_frame.unwrap_or_default();
+            if is_web {
+                stream.extend_from_slice(&encode_grpc_web_trailers_frame(st, &msg));
+            }
+            let body = if is_web_text {
+                encode_base64(&stream).into_bytes()
+            } else {
+                stream
+            };
+            GrpcHttpResponse {
+                content_type: resp_ct,
+                body,
+                grpc_status: st,
+                grpc_message: msg,
+            }
+        };
+
+        let Some(handler) = self.unary_methods.get(path) else {
+            return finish_resp(
+                None,
+                GrpcStatus::Unimplemented,
+                format!("unknown method {}", path),
+            );
+        };
+
+        let Ok(enc) = GrpcEncoding::parse_header(grpc_encoding_hdr) else {
+            return finish_resp(
+                None,
+                GrpcStatus::Unimplemented,
+                String::from("unsupported grpc-encoding"),
+            );
+        };
+
+        let wire_in = if is_web_text {
+            let Ok(s) = core::str::from_utf8(raw_body) else {
+                return finish_resp(
+                    None,
+                    GrpcStatus::Internal,
+                    String::from("invalid base64 utf8"),
+                );
+            };
+            match decode_base64(s.trim()) {
+                Ok(b) => b,
+                Err(_) => {
+                    return finish_resp(
+                        None,
+                        GrpcStatus::Internal,
+                        String::from("invalid grpc-web-text base64"),
+                    );
+                }
+            }
+        } else {
+            raw_body.to_vec()
+        };
+
+        let mut framer = GrpcFramer::new(enc, self.max_message_bytes);
+        framer.push_bytes(&wire_in);
+        let req_msg = match framer.next_frame() {
+            Ok(Some(GrpcFrame::Data(d))) => d,
+            Ok(_) => {
+                return finish_resp(
+                    None,
+                    GrpcStatus::Internal,
+                    String::from("incomplete grpc request frame"),
+                );
+            }
+            Err(_) => {
+                return finish_resp(
+                    None,
+                    GrpcStatus::ResourceExhausted,
+                    String::from("invalid or oversized grpc frame"),
+                );
+            }
+        };
+
+        match handler(&req_msg, metadata_headers) {
+            Ok(reply_proto) => {
+                let framed = encode_grpc_data_frame(&reply_proto, enc);
+                finish_resp(Some(framed), GrpcStatus::Ok, String::new())
+            }
+            Err((st, err_msg)) => finish_resp(None, st, err_msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rattle_protobuf::{ProtoReader, ProtoWriter};
+
+    #[test]
+    fn grpc_gzip_framing_timeouts_percent_messages_and_grpc_web_router() {
+        assert_eq!(parse_grpc_timeout_ms("1500m").unwrap(), 1_500);
+        assert_eq!(parse_grpc_timeout_ms("30S").unwrap(), 30_000);
+        assert_eq!(
+            decode_grpc_status_message(&encode_grpc_status_message("quota < 100%!")),
+            "quota < 100%!"
+        );
+        let bin_hdr = encode_binary_metadata(&[1, 2, 3, 4, 5]);
+        assert_eq!(decode_binary_metadata(&bin_hdr).unwrap(), vec![1, 2, 3, 4, 5]);
+
+        let mut router = GrpcServiceRouter::new();
+        router.register_unary("/market.v1.QuoteService/GetPrice", |req_bytes, _meta| {
+            let mut r = ProtoReader::new(req_bytes);
+            let mut symbol = String::new();
+            while let Some(f) = r
+                .next_field()
+                .map_err(|_| (GrpcStatus::Internal, String::from("bad proto")))?
+            {
+                if f.field_number == 1 {
+                    if let Ok(Some(s)) = f.value.as_str() {
+                        symbol = String::from(s);
+                    }
+                }
+            }
+            if symbol.is_empty() {
+                return Err((GrpcStatus::InvalidArgument, String::from("symbol required")));
+            }
+            let mut w = ProtoWriter::new();
+            let _ = w.write_string(1, &symbol);
+            let _ = w.write_uint64(2, 8_000);
+            Ok(w.into_bytes())
+        });
+
+        let mut req_proto = ProtoWriter::new();
+        req_proto.write_string(1, "DEEPSEEK_R1_USDT").unwrap();
+        let req_framed = encode_grpc_data_frame(&req_proto.into_bytes(), GrpcEncoding::Gzip);
+
+        // Dispatch over `application/grpc-web-text` + `grpc-encoding: gzip`!
+        let b64_req = encode_base64(&req_framed);
+        let resp = router.dispatch_http_post(
+            "/market.v1.QuoteService/GetPrice",
+            Some("application/grpc-web-text"),
+            Some("gzip"),
+            &[],
+            b64_req.as_bytes(),
+        );
+        assert_eq!(resp.grpc_status, GrpcStatus::Ok);
+
+        let raw_out = decode_base64(core::str::from_utf8(&resp.body).unwrap()).unwrap();
+        let mut out_framer = GrpcFramer::new(GrpcEncoding::Gzip, 1024 * 1024);
+        out_framer.push_bytes(&raw_out);
+        let GrpcFrame::Data(reply_bytes) = out_framer.next_frame().unwrap().unwrap() else {
+            panic!("expected data frame");
+        };
+        let GrpcFrame::WebTrailers(trailers) = out_framer.next_frame().unwrap().unwrap() else {
+            panic!("expected grpc-web trailer frame");
+        };
+        assert_eq!(trailers[0], (String::from("grpc-status"), String::from("0")));
+
+        let mut pr = ProtoReader::new(&reply_bytes);
+        let f1 = pr.next_field().unwrap().unwrap();
+        assert_eq!(f1.value.as_str().unwrap(), Some("DEEPSEEK_R1_USDT"));
+        let f2 = pr.next_field().unwrap().unwrap();
+        assert_eq!(f2.value.as_u64(), Some(8_000));
+    }
+}

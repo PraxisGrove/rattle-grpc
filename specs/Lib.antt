@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Canonical gRPC status code range invariant: 0 <= code <= 16.
+abbrev pub valid_grpc_status_code : ℕ → Bool
+valid_grpc_status_code code =
+  leb code 16

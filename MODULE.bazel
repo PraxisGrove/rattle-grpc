@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-grpc: gRPC over HTTP/2 and gRPC-Web 5-byte length-prefixed framer, gzip compression, status/timeout/metadata codecs & service router."""
+
+module(
+    name = "rattle_grpc",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_bigint", version = "0.1.0")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
+bazel_dep(name = "rattle_compress", version = "0.1.0")
+bazel_dep(name = "rattle_protobuf", version = "0.1.0")
+bazel_dep(name = "rattle_http2", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_bigint",
+    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
+    remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)
+
+git_override(
+    module_name = "rattle_compress",
+    commit = "7776b97b35d03d06cc0cbda6f4a36b5f9f08e76a",
+    remote = "https://github.com/PraxisGrove/rattle-compress.git",
+)
+
+git_override(
+    module_name = "rattle_protobuf",
+    commit = "dd275bfa77d26f9bbe8d2a26896c28748982fe61",
+    remote = "https://github.com/PraxisGrove/rattle-protobuf.git",
+)
+
+git_override(
+    module_name = "rattle_http2",
+    commit = "2b7160262cd498d49a5b965d33944448ddf27463",
+    remote = "https://github.com/PraxisGrove/rattle-http2.git",
+)
